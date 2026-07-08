@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hyvis — hypergraph sketcher</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #f6f7f9; }
+  canvas { display: block; cursor: crosshair; }
+  #toolbar {
+    position: fixed; top: 12px; left: 12px; display: flex; gap: 8px; align-items: center;
+    font: 13px/1.4 -apple-system, "Segoe UI", sans-serif; color: #3c4552;
+    background: rgba(255, 255, 255, 0.85); border: 1px solid #d7dbe2; border-radius: 10px;
+    padding: 8px 12px; backdrop-filter: blur(6px); user-select: none;
+  }
+  #toolbar b { color: #14171c; margin-right: 4px; font-size: 14px; }
+  #toolbar button {
+    font: inherit; color: #3c4552; background: #eef0f4; border: 1px solid #cbd1da;
+    border-radius: 6px; padding: 4px 10px; cursor: pointer;
+  }
+  #toolbar button:hover { background: #e2e6ec; color: #14171c; }
+  #help {
+    position: fixed; bottom: 12px; left: 12px;
+    font: 12px/1.7 -apple-system, "Segoe UI", sans-serif; color: #7a8391;
+    background: rgba(255, 255, 255, 0.85); border: 1px solid #d7dbe2; border-radius: 10px;
+    padding: 8px 12px; user-select: none; pointer-events: none;
+  }
+  #help kbd {
+    font: 11px ui-monospace, monospace; color: #3c4552; background: #eef0f4;
+    border: 1px solid #cdd3dc; border-radius: 4px; padding: 1px 5px; margin-right: 2px;
+  }
+  #toolbar button.active { background: #E09600; border-color: #E09600; color: #fff; }
+  .textedit {
+    position: fixed; transform: translate(-50%, -50%); text-align: center;
+    font: 14px -apple-system, "Segoe UI", sans-serif; color: #14171c;
+    background: #fff; border: 1px solid #E09600; border-radius: 4px;
+    padding: 2px 6px; outline: none; min-width: 60px;
+  }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="toolbar">
+  <b>hyvis</b>
+  <button id="undoBtn" title="Z">Undo</button>
+  <button id="textBtn" title="T">Text</button>
+  <button id="gridBtn" title="G">Grid</button>
+  <button id="clearBtn">Clear</button>
+  <button id="pngBtn">Export PNG</button>
+  <button id="jsonBtn">Export JSON</button>
+  <button id="tikzBtn">Export TikZ</button>
+</div>
+<div id="help">
+  <kbd>click</kbd> add vertex / toggle existing vertex into selection<br>
+  <kbd>drag</kbd> move a vertex or text &nbsp; <kbd>space</kbd> make hyperedge from selection<br>
+  <kbd>T</kbd> then click to place text &nbsp; <kbd>dbl-click</kbd> text to edit (empty deletes)<br>
+  <kbd>G</kbd> toggle grid snapping &nbsp; <kbd>right-click</kbd> node or <kbd>H</kbd> selection to hide/show<br>
+  <kbd>esc</kbd> clear selection &nbsp; <kbd>⌫</kbd> delete selected vertices &nbsp; <kbd>Z</kbd> undo
+</div>
+<script>
+"use strict";
+
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+
+const VERTEX_R = 6;
+const HIT_R = 14;
+const EDGE_PAD = 30;
+
+const PALETTE = [
+  "#6C9EFF", "#FF8A5C", "#55C99A", "#E96BC3",
+  "#F2C14E", "#9B7BFF", "#47C2D8", "#E36565",
+];
+
+const TEXT_FONT = '14px -apple-system, "Segoe UI", sans-serif';
+const GRID = 20; // px; 0.5 cm at the TikZ export scale
+
+let vertices = [];        // {id, x, y}
+let edges = [];           // {vertexIds: [id], color}
+let texts = [];           // {id, x, y, text}
+let selection = new Set(); // vertex ids in the edge being built
+let nextId = 1;
+let undoStack = [];
+
+let hoverId = null;
+let exporting = false;     // true while rendering for PNG export
+let snapOn = true;         // snap placement and drags to the grid
+let textMode = false;      // next click places a text box
+let editingTextId = null;  // text hidden on canvas while its editor is open
+let drag = null; // {obj, kind: "vertex"|"text", dx, dy, moved, snapshotTaken}
+
+// ---------- geometry ----------
+
+function convexHull(points) {
+  if (points.length < 3) return points.slice();
+  const pts = points.slice().sort((a, b) => a.x - b.x || a.y - b.y);
+  const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  const upper = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  lower.pop(); upper.pop();
+  return lower.concat(upper);
+}
+
+// Smooth enclosing blob: pad each center with a dense ring of sample points and
+// take the convex hull of all samples. With a fine ring the hull's corner arcs
+// deviate from a true circle by well under a pixel, so straight segments suffice
+// (a spline here overshoots at arc/line junctions and pokes outward).
+function blobPath(centers, pad) {
+  const K = 64;
+  const samples = [];
+  for (const c of centers) {
+    for (let i = 0; i < K; i++) {
+      const a = (2 * Math.PI * i) / K;
+      samples.push({ x: c.x + pad * Math.cos(a), y: c.y + pad * Math.sin(a) });
+    }
+  }
+  const hull = convexHull(samples);
+  const path = new Path2D();
+  if (hull.length === 0) return path;
+  path.moveTo(hull[0].x, hull[0].y);
+  for (let i = 1; i < hull.length; i++) path.lineTo(hull[i].x, hull[i].y);
+  path.closePath();
+  return path;
+}
+
+function vertexAt(x, y) {
+  for (let i = vertices.length - 1; i >= 0; i--) {
+    const v = vertices[i];
+    if (Math.hypot(v.x - x, v.y - y) <= HIT_R) return v;
+  }
+  return null;
+}
+
+function snap(n) {
+  return snapOn ? Math.round(n / GRID) * GRID : n;
+}
+
+function textAt(x, y) {
+  ctx.font = TEXT_FONT;
+  for (let i = texts.length - 1; i >= 0; i--) {
+    const t = texts[i];
+    const w = ctx.measureText(t.text).width;
+    if (Math.abs(x - t.x) <= w / 2 + 6 && Math.abs(y - t.y) <= 12) return t;
+  }
+  return null;
+}
+
+// ---------- state ----------
+
+function snapshot() {
+  undoStack.push(JSON.stringify({ vertices, edges, texts, nextId }));
+  if (undoStack.length > 200) undoStack.shift();
+}
+
+function undo() {
+  const s = undoStack.pop();
+  if (!s) return;
+  const st = JSON.parse(s);
+  vertices = st.vertices;
+  edges = st.edges;
+  texts = st.texts || [];
+  nextId = st.nextId;
+  const alive = new Set(vertices.map(v => v.id));
+  selection = new Set([...selection].filter(id => alive.has(id)));
+  draw();
+}
+
+function makeEdge() {
+  if (selection.size === 0) return;
+  snapshot();
+  edges.push({
+    vertexIds: [...selection],
+    color: PALETTE[edges.length % PALETTE.length],
+  });
+  selection.clear();
+  draw();
+}
+
+function deleteSelected() {
+  if (selection.size === 0) return;
+  snapshot();
+  vertices = vertices.filter(v => !selection.has(v.id));
+  edges = edges
+    .map(e => ({ ...e, vertexIds: e.vertexIds.filter(id => !selection.has(id)) }))
+    .filter(e => e.vertexIds.length > 0);
+  selection.clear();
+  draw();
+}
+
+// ---------- rendering ----------
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = window.innerWidth * dpr;
+  canvas.height = window.innerHeight * dpr;
+  canvas.style.width = window.innerWidth + "px";
+  canvas.style.height = window.innerHeight + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+
+  // grid dots
+  if (snapOn) {
+    ctx.fillStyle = "#d5dae1";
+    for (let x = GRID; x < window.innerWidth; x += GRID) {
+      for (let y = GRID; y < window.innerHeight; y += GRID) {
+        ctx.fillRect(x - 1, y - 1, 2, 2);
+      }
+    }
+  }
+
+  const byId = new Map(vertices.map(v => [v.id, v]));
+  ctx.lineJoin = "round";
+
+  // hyperedges, oldest first
+  edges.forEach(e => {
+    const centers = e.vertexIds.map(id => byId.get(id)).filter(Boolean);
+    if (centers.length === 0) return;
+    const path = blobPath(centers, EDGE_PAD);
+    ctx.fillStyle = "rgba(60, 69, 82, 0.16)"; // translucent gray; overlaps darken
+    ctx.fill(path);
+  });
+
+  // dashed preview blob around the selection being built
+  if (selection.size > 0 && !exporting) {
+    const centers = [...selection].map(id => byId.get(id)).filter(Boolean);
+    const path = blobPath(centers, EDGE_PAD);
+    ctx.strokeStyle = "#6b7480";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 6]);
+    ctx.stroke(path);
+    ctx.setLineDash([]);
+  }
+
+  // vertices
+  for (const v of vertices) {
+    if (selection.has(v.id) && !exporting) {
+      ctx.beginPath();
+      ctx.arc(v.x, v.y, VERTEX_R + 4, 0, 2 * Math.PI);
+      ctx.strokeStyle = "#E09600";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    if (v.hidden) {
+      // ghost outline: visible only in the editor, never in exports
+      if (!exporting) {
+        ctx.beginPath();
+        ctx.arc(v.x, v.y, VERTEX_R, 0, 2 * Math.PI);
+        ctx.strokeStyle = v.id === hoverId ? "#8b95a3" : "#c3c9d2";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([3, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      continue;
+    }
+    ctx.beginPath();
+    ctx.arc(v.x, v.y, VERTEX_R, 0, 2 * Math.PI);
+    ctx.fillStyle = v.id === hoverId ? "#4a5360" : "#14171c";
+    ctx.fill();
+  }
+
+  // text boxes
+  ctx.font = TEXT_FONT;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#14171c";
+  for (const t of texts) {
+    if (t.id === editingTextId) continue;
+    ctx.fillText(t.text, t.x, t.y);
+  }
+}
+
+// ---------- interaction ----------
+
+function setTextMode(on) {
+  textMode = on;
+  document.getElementById("textBtn").classList.toggle("active", on);
+  canvas.style.cursor = on ? "text" : "crosshair";
+}
+
+canvas.addEventListener("mousedown", (ev) => {
+  if (textMode) return;
+  const v = vertexAt(ev.offsetX, ev.offsetY);
+  const t = v ? null : textAt(ev.offsetX, ev.offsetY);
+  const obj = v || t;
+  if (obj) drag = { obj, kind: v ? "vertex" : "text", dx: obj.x - ev.offsetX, dy: obj.y - ev.offsetY, moved: false, snapshotTaken: false };
+});
+
+canvas.addEventListener("mousemove", (ev) => {
+  if (drag) {
+    const { obj } = drag;
+    if (!drag.moved && Math.hypot(obj.x - (ev.offsetX + drag.dx), obj.y - (ev.offsetY + drag.dy)) > 3) {
+      drag.moved = true;
+      if (!drag.snapshotTaken) { snapshot(); drag.snapshotTaken = true; }
+    }
+    if (drag.moved) {
+      obj.x = snap(ev.offsetX + drag.dx);
+      obj.y = snap(ev.offsetY + drag.dy);
+      draw();
+    }
+    return;
+  }
+  const v = vertexAt(ev.offsetX, ev.offsetY);
+  const id = v ? v.id : null;
+  canvas.style.cursor = textMode ? "text"
+    : v ? "pointer"
+    : textAt(ev.offsetX, ev.offsetY) ? "move"
+    : "crosshair";
+  if (id !== hoverId) { hoverId = id; draw(); }
+});
+
+canvas.addEventListener("mouseup", (ev) => {
+  if (textMode) {
+    setTextMode(false);
+    openTextEditor(snap(ev.offsetX), snap(ev.offsetY), null);
+    return;
+  }
+  const wasDrag = drag && drag.moved;
+  const clicked = drag ? drag : null;
+  drag = null;
+  if (wasDrag) return;
+
+  if (clicked && clicked.kind === "vertex") {
+    // plain click on an existing vertex: toggle it in the selection
+    const id = clicked.obj.id;
+    if (selection.has(id)) selection.delete(id);
+    else selection.add(id);
+  } else if (clicked) {
+    return; // plain click on a text: no-op (double-click edits)
+  } else {
+    // click on empty canvas: new vertex, added to the selection
+    snapshot();
+    const v = { id: nextId++, x: snap(ev.offsetX), y: snap(ev.offsetY) };
+    vertices.push(v);
+    selection.add(v.id);
+  }
+  draw();
+});
+
+canvas.addEventListener("contextmenu", (ev) => {
+  ev.preventDefault();
+  const v = vertexAt(ev.offsetX, ev.offsetY);
+  if (v) {
+    snapshot();
+    v.hidden = !v.hidden;
+    draw();
+  }
+});
+
+canvas.addEventListener("dblclick", (ev) => {
+  const t = textAt(ev.offsetX, ev.offsetY);
+  if (t) openTextEditor(t.x, t.y, t);
+});
+
+canvas.addEventListener("mouseleave", () => { hoverId = null; draw(); });
+
+window.addEventListener("keydown", (ev) => {
+  if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+  if (ev.key === " ") { ev.preventDefault(); makeEdge(); }
+  else if (ev.key === "Escape") { setTextMode(false); selection.clear(); draw(); }
+  else if (ev.key === "Backspace" || ev.key === "Delete") { ev.preventDefault(); deleteSelected(); }
+  else if (ev.key.toLowerCase() === "z") { ev.preventDefault(); undo(); }
+  else if (ev.key.toLowerCase() === "t") { ev.preventDefault(); setTextMode(!textMode); }
+  else if (ev.key.toLowerCase() === "g") { ev.preventDefault(); setSnap(!snapOn); }
+  else if (ev.key.toLowerCase() === "h") {
+    ev.preventDefault();
+    if (selection.size === 0) return;
+    snapshot();
+    for (const v of vertices) if (selection.has(v.id)) v.hidden = !v.hidden;
+    draw();
+  }
+});
+
+function setSnap(on) {
+  snapOn = on;
+  document.getElementById("gridBtn").classList.toggle("active", on);
+  draw();
+}
+
+function openTextEditor(x, y, existing) {
+  if (editingTextId !== null) return;
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "textedit";
+  input.style.left = x + "px";
+  input.style.top = y + "px";
+  if (existing) {
+    input.value = existing.text;
+    editingTextId = existing.id;
+    draw();
+  }
+  document.body.appendChild(input);
+  input.focus();
+  input.select();
+
+  let done = false;
+  const commit = (cancelled) => {
+    if (done) return;
+    done = true;
+    input.remove();
+    editingTextId = null;
+    const value = input.value.trim();
+    if (!cancelled) {
+      if (existing) {
+        snapshot();
+        if (value) existing.text = value;
+        else texts = texts.filter(t => t.id !== existing.id);
+      } else if (value) {
+        snapshot();
+        texts.push({ id: nextId++, x, y, text: value });
+      }
+    }
+    draw();
+  };
+  input.addEventListener("keydown", (ev) => {
+    ev.stopPropagation();
+    if (ev.key === "Enter") commit(false);
+    else if (ev.key === "Escape") commit(true);
+  });
+  input.addEventListener("blur", () => commit(false));
+}
+
+// ---------- toolbar ----------
+
+function download(filename, dataUrl) {
+  const a = document.createElement("a");
+  a.download = filename;
+  a.href = dataUrl;
+  a.click();
+}
+
+document.getElementById("undoBtn").addEventListener("click", undo);
+document.getElementById("textBtn").addEventListener("click", () => setTextMode(!textMode));
+document.getElementById("gridBtn").addEventListener("click", () => setSnap(!snapOn));
+
+document.getElementById("clearBtn").addEventListener("click", () => {
+  if (vertices.length === 0 && edges.length === 0 && texts.length === 0) return;
+  snapshot();
+  vertices = []; edges = []; texts = []; selection.clear();
+  draw();
+});
+
+document.getElementById("pngBtn").addEventListener("click", () => {
+  const wasOn = snapOn;
+  snapOn = false; // keep grid dots out of the export
+  exporting = true; // hide ghosts, selection rings, preview blob
+  draw();
+  download("hypergraph.png", canvas.toDataURL("image/png"));
+  snapOn = wasOn;
+  exporting = false;
+  draw();
+});
+
+document.getElementById("jsonBtn").addEventListener("click", () => {
+  const data = {
+    vertices: vertices.map(v => ({ id: v.id, x: v.x, y: v.y, hidden: !!v.hidden })),
+    edges: edges.map(e => ({ vertices: e.vertexIds })),
+    texts: texts.map(t => ({ x: t.x, y: t.y, text: t.text })),
+  };
+  download("hypergraph.json",
+    "data:application/json;charset=utf-8," + encodeURIComponent(JSON.stringify(data, null, 2)));
+});
+
+// ---------- TikZ export ----------
+
+const TIKZ_SCALE = 40; // canvas px per TikZ cm
+const tfmt = n => String(Math.round(n * 1000) / 1000);
+
+// Exact enclosing blob as a TikZ path: the boundary of the hull of the centers
+// padded by `pad` is straight offset segments joined by arcs around each hull
+// vertex — no sampling needed.
+function tikzBlob(centersPx, padPx) {
+  const seen = new Set();
+  const pts = [];
+  for (const c of centersPx) {
+    const k = Math.round(c.x) + "," + Math.round(c.y);
+    if (!seen.has(k)) {
+      seen.add(k);
+      pts.push({ x: c.x / TIKZ_SCALE, y: -c.y / TIKZ_SCALE }); // y flips: canvas is y-down
+    }
+  }
+  const r = padPx / TIKZ_SCALE;
+  if (pts.length === 1) return `(${tfmt(pts[0].x)},${tfmt(pts[0].y)}) circle[radius=${tfmt(r)}]`;
+
+  const hull = convexHull(pts);
+  let area = 0;
+  for (let i = 0; i < hull.length; i++) {
+    const a = hull[i], b = hull[(i + 1) % hull.length];
+    area += a.x * b.y - b.x * a.y;
+  }
+  if (area < 0) hull.reverse(); // ensure CCW so the offset normals point outward
+
+  const m = hull.length;
+  const sides = hull.map((A, i) => {
+    const B = hull[(i + 1) % m];
+    const L = Math.hypot(B.x - A.x, B.y - A.y);
+    const n = { x: (B.y - A.y) / L, y: -(B.x - A.x) / L };
+    return { A, B, n, ang: Math.atan2(n.y, n.x) * 180 / Math.PI };
+  });
+
+  let s = `(${tfmt(sides[0].A.x + r * sides[0].n.x)},${tfmt(sides[0].A.y + r * sides[0].n.y)})`;
+  for (let i = 0; i < m; i++) {
+    const e = sides[i], next = sides[(i + 1) % m];
+    s += ` -- (${tfmt(e.B.x + r * e.n.x)},${tfmt(e.B.y + r * e.n.y)})`;
+    let a2 = next.ang;
+    while (a2 < e.ang - 1e-9) a2 += 360;
+    s += ` arc[start angle=${tfmt(e.ang)}, end angle=${tfmt(a2)}, radius=${tfmt(r)}]`;
+  }
+  return s + " -- cycle";
+}
+
+document.getElementById("tikzBtn").addEventListener("click", () => {
+  const byId = new Map(vertices.map(v => [v.id, v]));
+  const out = ["% requires \\usepackage{tikz}"];
+
+  out.push("\\begin{tikzpicture}");
+  for (const e of edges) {
+    const centers = e.vertexIds.map(id => byId.get(id)).filter(Boolean);
+    if (centers.length === 0) continue;
+    out.push(`  \\fill[black, fill opacity=0.13] ${tikzBlob(centers, EDGE_PAD)};`);
+  }
+  for (const v of vertices) {
+    if (v.hidden) continue;
+    out.push(`  \\fill (${tfmt(v.x / TIKZ_SCALE)},${tfmt(-v.y / TIKZ_SCALE)}) circle[radius=${tfmt(VERTEX_R / TIKZ_SCALE)}];`);
+  }
+  for (const t of texts) {
+    out.push(`  \\node at (${tfmt(t.x / TIKZ_SCALE)},${tfmt(-t.y / TIKZ_SCALE)}) {${t.text}};`);
+  }
+  out.push("\\end{tikzpicture}");
+
+  download("hypergraph.tex",
+    "data:text/plain;charset=utf-8," + encodeURIComponent(out.join("\n") + "\n"));
+});
+
+window.addEventListener("resize", resize);
+setSnap(true);
+resize();
+</script>
+</body>
+</html>
